@@ -310,7 +310,7 @@ socket.on("open", () => {
 });
 
 socket.on("message", (event) => {
-  if (event.type === "message_received") {
+  if (event.type === "event" && event.eventType === "message.received") {
     console.log(`New email: ${event.message.subject}`);
   }
 });
