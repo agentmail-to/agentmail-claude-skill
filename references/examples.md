@@ -491,7 +491,7 @@ app.listen(8080);
 ### WebSocket Listener
 
 ```typescript
-import { AgentMailClient, AgentMail } from "agentmail";
+import { AgentMailClient } from "agentmail";
 
 const client = new AgentMailClient();
 
@@ -505,8 +505,8 @@ async function main() {
     });
   });
   
-  socket.on("message", async (event: AgentMail.MessageReceivedEvent) => {
-    if (event.type === "message_received") {
+  socket.on("message", async (event) => {
+    if (event.type === "event" && event.eventType === "message.received") {
       console.log(`New email: ${event.message.subject}`);
       
       await client.inboxes.messages.reply(
