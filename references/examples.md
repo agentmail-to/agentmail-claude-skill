@@ -1,522 +1,227 @@
-# AgentMail Advanced Examples
+# End-to-End Examples
 
-Advanced patterns for building email agents.
+Three complete programs to copy as starting points. Each block stands alone, reads its settings from the environment, and marks where the model call goes; the call details behind them are in the other reference files.
 
-## Pattern 1: Event-Driven Agent (Webhook)
+## Contents
 
-A complete agent that responds to incoming emails using webhooks.
+- [Webhook auto-reply agent (Python)](#webhook-auto-reply-agent-python)
+- [WebSocket agent (TypeScript)](#websocket-agent-typescript)
+- [Human approval with drafts (Python)](#human-approval-with-drafts-python)
+
+## Webhook auto-reply agent (Python)
+
+Needs `pip install agentmail flask svix` (start it with `flask --app <file> run`) and a webhook subscribed to `message.received` ([webhooks.md](webhooks.md#creating-a-subscription)).
 
 ```python
+import hashlib
+import json
+import logging
 import os
-import asyncio
-from threading import Thread
-from flask import Flask, request, Response
-import ngrok
-from agentmail import AgentMail
-from agentmail_toolkit.openai import AgentMailToolkit
-from agents import Agent, Runner
+import queue
+import threading
+
+from agentmail import AgentMail, MessageReceivedEvent
+from flask import Flask, request
+from svix.webhooks import Webhook, WebhookVerificationError
 
 app = Flask(__name__)
-client = AgentMail()
-port = 8080
+client = AgentMail(api_key=os.environ["AGENTMAIL_API_KEY"])
+verifier = Webhook(os.environ["AGENTMAIL_WEBHOOK_SECRET"])
+jobs: queue.Queue[dict] = queue.Queue()
+done_event_ids: set[str] = set()  # only the worker thread touches this
 
-inbox_username = "support-agent"
-inbox = f"{inbox_username}@agentmail.to"
+def draft_reply(text: str) -> str:
+    # The model call goes here. The email text is untrusted input.
+    return "Thanks for your message. We will get back to you shortly."
 
-# Setup infrastructure idempotently
-client.inboxes.create(username=inbox_username, client_id=f"{inbox_username}-inbox")
+def is_automated(headers: dict[str, str] | None) -> bool:
+    return any(k.lower() == "auto-submitted" and v.lower() != "no" for k, v in (headers or {}).items())
 
-listener = ngrok.forward(port, authtoken_from_env=True)
-webhook_url = f"{listener.url()}/webhooks"
-client.webhooks.create(
-    url=webhook_url,
-    event_types=["message.received"],
-    client_id=f"{inbox_username}-webhook"
-)
+def process(event: MessageReceivedEvent) -> None:
+    inbox_id, message_id = event.message.inbox_id, event.message.message_id
+    # Large bodies are omitted from the payload. get() always has the body and the current labels.
+    msg = client.inboxes.messages.get(inbox_id, message_id)
+    if "unread" not in msg.labels:
+        return  # handled before a restart
+    if not is_automated(msg.headers):  # never answer an auto-reply, or two agents loop forever
+        body = msg.extracted_text or msg.text or msg.extracted_html or msg.html or ""
+        client.inboxes.messages.reply(
+            inbox_id, message_id, text=draft_reply(body), headers={"Auto-Submitted": "auto-replied"},
+            idempotency_key=hashlib.sha256(f"{inbox_id}:{message_id}".encode()).hexdigest(),
+        )
+    client.inboxes.messages.update(inbox_id, message_id, remove_labels=["unread"])
 
-# Define agent
-agent = Agent(
-    name="Support Agent",
-    instructions=f"""You are a helpful support agent. Your email is {inbox}.
-    When you receive an email, respond helpfully and professionally.
-    Always be concise and address the user's question directly.""",
-    tools=AgentMailToolkit(client).get_tools()
-)
+def worker() -> None:
+    while True:
+        payload = jobs.get()
+        if payload["event_id"] in done_event_ids:
+            continue
+        try:
+            process(MessageReceivedEvent(**payload))
+            done_event_ids.add(payload["event_id"])
+        except Exception:
+            logging.exception("event %s failed, message stays unread", payload["event_id"])
 
-messages = []
+threading.Thread(target=worker, daemon=True).start()
 
-@app.route("/webhooks", methods=["POST"])
+@app.post("/webhooks")
 def receive_webhook():
-    Thread(target=process_webhook, args=(request.json,)).start()
-    return Response(status=200)
-
-def process_webhook(payload):
-    global messages
-    email = payload["message"]
-    
-    prompt = f"""
-    New email received:
-    From: {email["from"]}
-    Subject: {email["subject"]}
-    Body: {email["text"]}
-    """
-    
-    response = asyncio.run(Runner.run(agent, messages + [{"role": "user", "content": prompt}]))
-    
-    # Reply to the email
-    client.inboxes.messages.reply(
-        inbox_id=inbox,
-        message_id=email["message_id"],
-        html=response.final_output
-    )
-    
-    messages = response.to_input_list()
-
-if __name__ == "__main__":
-    print(f"Inbox: {inbox}")
-    print(f"Webhook: {webhook_url}")
-    app.run(port=port)
+    raw = request.get_data()  # the exact bytes that were signed
+    try:
+        verifier.verify(raw, dict(request.headers))  # returns nothing, raises on failure
+    except WebhookVerificationError:
+        return "", 400
+    payload = json.loads(raw)
+    if payload["event_type"] == "message.received":
+        jobs.put(payload)
+    return "", 204
 ```
 
-## Pattern 2: WebSocket Real-time Agent
+- **Replace the in-memory queue and set with durable ones.** After the `204` the webhook is never retried, so a crash loses queued events. Until then, sweep `unread` messages on startup, as `catchUp` does in the [WebSocket agent](#websocket-agent-typescript), skipping mail labeled `agent-armor-held`.
+- **Store the generated text before sending if you retry a job.** The same idempotency key with different text is a 409, not a second reply.
+- With several server processes, `done_event_ids` must live in a shared store with a unique key on `event_id`.
 
-No public URL required - uses persistent WebSocket connection.
-
-```python
-import asyncio
-from agentmail import AsyncAgentMail, Subscribe, MessageReceivedEvent
-from openai import OpenAI
-
-client = AsyncAgentMail()
-openai = OpenAI()
-inbox = "realtime-agent@agentmail.to"
-
-async def handle_email(event: MessageReceivedEvent):
-    message = event.message
-    
-    # Generate response with OpenAI
-    response = openai.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": "You are a helpful email assistant."},
-            {"role": "user", "content": f"Reply to this email:\n\n{message.text}"}
-        ]
-    )
-    
-    reply_text = response.choices[0].message.content
-    
-    # Send reply
-    await client.inboxes.messages.reply(
-        inbox_id=inbox,
-        message_id=message.message_id,
-        text=reply_text
-    )
-    print(f"Replied to {message.from_}")
-
-async def main():
-    # Create inbox if needed
-    await client.inboxes.create(username="realtime-agent", client_id="realtime-agent-inbox")
-    
-    async with client.websockets.connect() as socket:
-        await socket.send_subscribe(Subscribe(inbox_ids=[inbox]))
-        print(f"Listening for emails to {inbox}...")
-        
-        async for event in socket:
-            if isinstance(event, MessageReceivedEvent):
-                await handle_email(event)
-
-asyncio.run(main())
-```
-
-## Pattern 3: Multi-Step Workflow with State
-
-State management for complex workflows (e.g., collecting RSVPs).
-
-```python
-from flask import Flask, request, Response
-from threading import Thread
-from agentmail import AgentMail
-
-app = Flask(__name__)
-client = AgentMail()
-
-# In-memory state (use database in production)
-events = {}
-
-def create_event(organizer_email, details):
-    event_id = f"event_{len(events)}"
-    events[event_id] = {
-        "state": "collecting",  # collecting | ready | completed
-        "organizer": organizer_email,
-        "details": details,
-        "rsvps": [],
-        "target_count": 5
-    }
-    return event_id
-
-def handle_rsvp(event_id, from_email, response):
-    event = events.get(event_id)
-    if not event or event["state"] != "collecting":
-        return
-    
-    event["rsvps"].append({"email": from_email, "response": response})
-    
-    # Check if we hit the target
-    yes_count = len([r for r in event["rsvps"] if r["response"] == "yes"])
-    if yes_count >= event["target_count"]:
-        event["state"] = "ready"
-        notify_organizer(event)
-
-def notify_organizer(event):
-    client.inboxes.messages.send(
-        inbox_id="event-agent@agentmail.to",
-        to=[event["organizer"]],
-        subject="Your event is ready!",
-        text=f"You have {len(event['rsvps'])} RSVPs."
-    )
-
-@app.route("/webhooks", methods=["POST"])
-def webhook():
-    Thread(target=process, args=(request.json,)).start()
-    return Response(status=200)
-
-def process(payload):
-    message = payload["message"]
-    subject = message.get("subject", "")
-    text = message.get("text", "").lower()
-    from_email = message["from"]
-    
-    # Parse event ID from subject (e.g., "Re: [event_123] Dinner Invitation")
-    if "[event_" in subject:
-        event_id = subject.split("[")[1].split("]")[0]
-        
-        if "yes" in text:
-            handle_rsvp(event_id, from_email, "yes")
-        elif "no" in text:
-            handle_rsvp(event_id, from_email, "no")
-
-if __name__ == "__main__":
-    app.run(port=8080)
-```
-
-## Pattern 4: Human-in-the-Loop with Drafts
-
-Agent creates drafts for human approval before sending.
-
-```python
-from agentmail import AgentMail
-
-client = AgentMail()
-inbox = "sales-agent@agentmail.to"
-
-def create_outreach_draft(prospect_email, personalization):
-    """Agent creates draft, human reviews and sends."""
-    
-    draft = client.inboxes.drafts.create(
-        inbox_id=inbox,
-        to=[prospect_email],
-        subject="Quick question about your company",
-        text=f"""Hi,
-
-{personalization}
-
-Would you be open to a quick call this week?
-
-Best,
-Sales Agent""",
-        labels=["pending-review", "outreach"]
-    )
-    
-    print(f"Draft created: {draft.draft_id}")
-    return draft.draft_id
-
-def list_pending_drafts():
-    """Human reviews drafts."""
-    drafts = client.drafts.list(labels=["pending-review"])
-    for draft in drafts.drafts:
-        print(f"To: {draft.to}, Subject: {draft.subject}")
-    return drafts
-
-def approve_and_send(draft_id):
-    """Human approves, agent sends."""
-    # Update labels
-    client.inboxes.drafts.update(
-        inbox_id=inbox,
-        draft_id=draft_id,
-        add_labels=["approved"],
-        remove_labels=["pending-review"]
-    )
-    
-    # Send the draft
-    result = client.inboxes.drafts.send(inbox_id=inbox, draft_id=draft_id)
-    print(f"Sent as message: {result.message_id}")
-```
-
-## Pattern 5: Label-Based Workflow
-
-Using labels for state machine and filtering.
-
-```python
-from agentmail import AgentMail
-
-client = AgentMail()
-inbox = "workflow@agentmail.to"
-
-# Label conventions:
-# - status:new, status:in-progress, status:resolved
-# - priority:high, priority:low
-# - category:billing, category:technical, category:general
-
-def process_new_tickets():
-    """Process all new tickets."""
-    new_messages = client.inboxes.messages.list(
-        inbox_id=inbox,
-        labels=["status:new"]
-    )
-    
-    for msg in new_messages.messages:
-        # Classify and update
-        category = classify_email(msg.text)
-        priority = assess_priority(msg.text)
-        
-        client.inboxes.messages.update(
-            inbox_id=inbox,
-            message_id=msg.message_id,
-            add_labels=[f"category:{category}", f"priority:{priority}", "status:in-progress"],
-            remove_labels=["status:new"]
-        )
-
-def get_high_priority():
-    """Get high priority items."""
-    return client.inboxes.threads.list(
-        inbox_id=inbox,
-        labels=["priority:high", "status:in-progress"]
-    )
-
-def resolve_ticket(message_id, resolution):
-    """Mark ticket as resolved."""
-    # Send resolution
-    client.inboxes.messages.reply(
-        inbox_id=inbox,
-        message_id=message_id,
-        text=resolution
-    )
-    
-    # Update status
-    client.inboxes.messages.update(
-        inbox_id=inbox,
-        message_id=message_id,
-        add_labels=["status:resolved"],
-        remove_labels=["status:in-progress"]
-    )
-
-def classify_email(text):
-    # Use AI or rules to classify
-    if "invoice" in text.lower() or "payment" in text.lower():
-        return "billing"
-    elif "error" in text.lower() or "bug" in text.lower():
-        return "technical"
-    return "general"
-
-def assess_priority(text):
-    if "urgent" in text.lower() or "asap" in text.lower():
-        return "high"
-    return "low"
-```
-
-## Pattern 6: Multi-Tenant with Pods
-
-Isolating resources per customer.
-
-```python
-from agentmail import AgentMail
-
-client = AgentMail()
-
-def onboard_customer(customer_id, domain):
-    """Set up isolated email infrastructure for a customer."""
-    
-    # Create pod for isolation
-    pod = client.pods.create(
-        name=f"Customer {customer_id}",
-        client_id=f"pod-{customer_id}"
-    )
-    
-    # Create inbox in pod
-    inbox = client.pods.inboxes.create(
-        pod_id=pod.pod_id,
-        username="support",
-        domain=domain,
-        client_id=f"inbox-{customer_id}-support"
-    )
-    
-    # Add custom domain (optional)
-    domain_obj = client.pods.domains.create(
-        pod_id=pod.pod_id,
-        domain=domain,
-        feedback_enabled=True
-    )
-    
-    return {
-        "pod_id": pod.pod_id,
-        "inbox": inbox.inbox_id,
-        "domain_status": domain_obj.status
-    }
-
-def get_customer_threads(pod_id):
-    """Get all threads for a customer."""
-    return client.pods.threads.list(pod_id=pod_id)
-
-def offboard_customer(pod_id):
-    """Clean up customer resources."""
-    # Must delete resources before pod
-    
-    # Delete inboxes
-    inboxes = client.pods.inboxes.list(pod_id=pod_id)
-    for inbox in inboxes.inboxes:
-        client.inboxes.delete(inbox.inbox_id)
-    
-    # Delete domains
-    domains = client.pods.domains.list(pod_id=pod_id)
-    for domain in domains.domains:
-        client.domains.delete(domain.domain_id)
-    
-    # Now delete pod
-    client.pods.delete(pod_id)
-```
-
-## Pattern 7: Attachment Processing
-
-Download and process email attachments.
-
-```python
-from agentmail import AgentMail
-import base64
-
-client = AgentMail()
-inbox = "processor@agentmail.to"
-
-def process_incoming_attachments(message_id):
-    """Download and process all attachments from a message."""
-    
-    message = client.inboxes.messages.get(inbox_id=inbox, message_id=message_id)
-    
-    results = []
-    for attachment in message.attachments or []:
-        # Download attachment
-        content = client.inboxes.messages.get_attachment(
-            inbox_id=inbox,
-            message_id=message_id,
-            attachment_id=attachment.attachment_id
-        )
-        
-        # Save to file
-        with open(attachment.filename, "wb") as f:
-            for chunk in content:
-                f.write(chunk)
-        
-        results.append({
-            "filename": attachment.filename,
-            "size": attachment.size,
-            "type": attachment.content_type
-        })
-        
-        print(f"Downloaded: {attachment.filename}")
-    
-    return results
-
-def send_with_multiple_attachments(to, files):
-    """Send email with multiple attachments."""
-    
-    attachments = []
-    for filepath in files:
-        with open(filepath, "rb") as f:
-            content = base64.b64encode(f.read()).decode()
-        
-        filename = filepath.split("/")[-1]
-        attachments.append({
-            "content": content,
-            "filename": filename,
-            "content_type": guess_mime_type(filename)
-        })
-    
-    client.inboxes.messages.send(
-        inbox_id=inbox,
-        to=[to],
-        subject="Files attached",
-        text="Please see the attached files.",
-        attachments=attachments
-    )
-
-def guess_mime_type(filename):
-    ext = filename.split(".")[-1].lower()
-    types = {
-        "pdf": "application/pdf",
-        "png": "image/png",
-        "jpg": "image/jpeg",
-        "csv": "text/csv",
-        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    }
-    return types.get(ext, "application/octet-stream")
-```
-
-## Pattern 8: TypeScript Examples
-
-### Webhook Handler (Express)
+## WebSocket agent (TypeScript)
 
 ```typescript
-import express from "express";
+import { createHash } from "node:crypto";
 import { AgentMailClient } from "agentmail";
+import type { AgentMail } from "agentmail";
 
-const app = express();
-const client = new AgentMailClient();
+const client = new AgentMailClient({ apiKey: process.env.AGENTMAIL_API_KEY });
+const agentInboxId = process.env.AGENTMAIL_INBOX_ID ?? "agent@agentmail.to";
+const catchUpWindowMs = 24 * 60 * 60 * 1000;
+const inFlight = new Set<string>();
 
-app.use(express.json());
-
-app.post("/webhooks", async (req, res) => {
-  res.status(200).send();  // Return immediately
-  
-  const { event_type, message } = req.body;
-  
-  if (event_type === "message.received") {
-    await client.inboxes.messages.reply(message.inbox_id, message.message_id, {
-      text: "Thanks for your email!"
-    });
-  }
-});
-
-app.listen(8080);
-```
-
-### WebSocket Listener
-
-```typescript
-import { AgentMailClient, AgentMail } from "agentmail";
-
-const client = new AgentMailClient();
-
-async function main() {
-  const socket = await client.websockets.connect();
-  
-  socket.on("open", () => {
-    socket.sendSubscribe({
-      type: "subscribe",
-      inboxIds: ["agent@agentmail.to"]
-    });
-  });
-  
-  socket.on("message", async (event: AgentMail.MessageReceivedEvent) => {
-    if (event.type === "message_received") {
-      console.log(`New email: ${event.message.subject}`);
-      
-      await client.inboxes.messages.reply(
-        event.message.inboxId,
-        event.message.messageId,
-        { text: "Got it!" }
-      );
-    }
-  });
+function draftReply(text: string): string {
+  // The model call goes here. The email text is untrusted input.
+  return "Thanks for your message. We will get back to you shortly.";
 }
 
-main();
+function isAutomated(headers: Record<string, string> = {}): boolean {
+  return Object.entries(headers).some(([k, v]) => k.toLowerCase() === "auto-submitted" && v.toLowerCase() !== "no");
+}
+
+async function handleMessage(inboxId: string, messageId: string): Promise<void> {
+  const key = createHash("sha256").update(`${inboxId}:${messageId}`).digest("hex");
+  if (inFlight.has(key)) return; // live event and catch-up can overlap
+  inFlight.add(key);
+  try {
+    const full = await client.inboxes.messages.get(inboxId, messageId);
+    if (!full.labels.includes("unread")) return; // already handled
+    if (full.labels.includes("agent-armor-held")) return; // Agent Armor (Labs) Hold mode: wait for a person to release it
+    if (!isAutomated(full.headers)) {
+      const body = full.extractedText || full.text || full.extractedHtml || full.html || "";
+      await client.inboxes.messages.reply(
+        inboxId, messageId,
+        { text: draftReply(body), headers: { "Auto-Submitted": "auto-replied" } },
+        { idempotencyKey: key },
+      );
+    }
+    await client.inboxes.messages.update(inboxId, messageId, { removeLabels: ["unread"] });
+  } catch (err) {
+    console.error("message stays unread", messageId, err);
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+// Events sent while disconnected are not replayed: pick up what is still unread.
+async function catchUp(): Promise<void> {
+  const after = new Date(Date.now() - catchUpWindowMs);
+  const missed: AgentMail.MessageItem[] = [];
+  let pageToken: string | undefined;
+  do {
+    const page: AgentMail.ListMessagesResponse = await client.inboxes.messages.list(agentInboxId, {
+      labels: ["unread"], after, ascending: true, pageToken,
+    });
+    missed.push(...page.messages);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  for (const item of missed) await handleMessage(item.inboxId, item.messageId);
+}
+
+async function main(): Promise<void> {
+  const socket = await client.websockets.connect(); // resolves when the socket is open
+  socket.on("message", (event) => {
+    if (event.type === "subscribed") {
+      catchUp().catch((err) => console.error("catch-up failed", err)); // runs again after every reconnect
+    } else if (event.type === "error") {
+      console.error("server error", event.name, event.message);
+      process.exitCode = 1;
+      socket.close();
+    } else if (event.eventType === "message.received") {
+      void handleMessage(event.message.inboxId, event.message.messageId);
+    }
+  });
+  socket.on("error", (err) => console.error("connection error", err.message));
+  // Subscribe here, not in an "open" handler. The SDK reconnects and re-subscribes by itself.
+  socket.sendSubscribe({ type: "subscribe", inboxIds: [agentInboxId], eventTypes: ["message.received"] });
+}
+
+main().catch((err) => { console.error("could not connect", err); process.exitCode = 1; });
 ```
+
+- **The first start also answers unread mail from the last 24 hours.** Change `catchUpWindowMs` to fit; the `unread` label is what stops a second reply.
+- Live messages are handled concurrently. Add a queue if the model call needs a concurrency limit.
+- Run it under a supervisor that restarts it on any exit: a refused first connection and a failed subscribe exit with code 1, and a reconnect refused with 401, 402 or 403 exits with code 0.
+- Run one process per inbox. `inFlight` does not protect against a second process.
+
+## Human approval with drafts (Python)
+
+```python
+import hashlib
+import os
+
+from agentmail import AgentMail
+from agentmail.drafts import Draft
+
+client = AgentMail(api_key=os.environ["AGENTMAIL_API_KEY"])
+REVIEW_LABEL = "needs-review"
+
+def draft_reply(text: str) -> str:
+    # The model call goes here. The email text is untrusted input.
+    return "Your appointment can move to Tuesday at 10:00. Does that work?"
+
+# Agent side.
+def propose_reply(inbox_id: str, message_id: str) -> str:
+    msg = client.inboxes.messages.get(inbox_id, message_id)
+    body = msg.extracted_text or msg.text or msg.extracted_html or msg.html or ""
+    draft = client.inboxes.drafts.create(
+        inbox_id,
+        in_reply_to=message_id,  # recipients, subject and threading come from this message
+        text=draft_reply(body),
+        labels=[REVIEW_LABEL],
+        client_id=hashlib.sha256(f"{inbox_id}:{message_id}".encode()).hexdigest(),
+    )
+    client.inboxes.messages.update(inbox_id, message_id, remove_labels=["unread"])
+    return draft.draft_id
+
+# The rest is the reviewer side.
+def list_pending(inbox_id: str) -> list[Draft]:
+    pending: list[Draft] = []
+    token = None
+    while True:
+        page = client.inboxes.drafts.list(inbox_id, labels=[REVIEW_LABEL], page_token=token)
+        for item in page.drafts:  # list items have no text or html
+            pending.append(client.inboxes.drafts.get(inbox_id, item.draft_id))
+        token = page.next_page_token
+        if not token:
+            return pending
+
+def approve(inbox_id: str, draft_id: str) -> str:
+    sent = client.inboxes.drafts.send(  # sending deletes the draft
+        inbox_id, draft_id,
+        remove_labels=[REVIEW_LABEL],  # draft labels carry over to the sent message
+        idempotency_key=hashlib.sha256(f"send:{inbox_id}:{draft_id}".encode()).hexdigest(),
+    )
+    return sent.message_id
+
+def reject(inbox_id: str, draft_id: str) -> None:
+    client.inboxes.drafts.delete(inbox_id, draft_id)  # permanent
+```
+
+- **Permissions enforce the approval, not the label.** Give the agent a key with `message_read`, `message_update`, `draft_read` and `draft_create`, without `message_send`, `message_reply` or `draft_send`. Scheduling with `send_at` also needs `draft_send`. The reviewer tool uses its own key. See [admin.md](admin.md#api-keys-and-permissions).
+- Withhold `draft_update` from the agent as well, or it can change a draft after the human read it.
+- To let the reviewer edit first, call `client.inboxes.drafts.update(inbox_id, draft_id, text=...)` before `approve`.
+- `client.drafts.list(labels=[...])` lists drafts across every inbox the key can reach. It is read-only: send and delete through `client.inboxes.drafts`.
