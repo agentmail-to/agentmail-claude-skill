@@ -2,6 +2,8 @@
 
 A Claude Skill that teaches Claude how to build email agents using the AgentMail API.
 
+The skill content mirrors the `agentmail` skill in [agentmail-skills](https://github.com/agentmail-to/agentmail-skills), where AgentMail maintains its skills. Propose content changes there; this repository packages that one skill for manual install.
+
 ## What is a Claude Skill?
 
 A skill is a folder of instructions and supporting files that Claude loads on demand. Claude keeps each skill's name and description in context, and reads `SKILL.md` and the files it links to only when a task calls for them. Anthropic's [Agent Skills overview](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview) explains how this works.
@@ -12,47 +14,39 @@ Skills use the open [Agent Skills](https://agentskills.io) format, so the same f
 
 ```
 agentmail-claude-skill/
-├── SKILL.md              # Core skill file (~450 lines)
+├── SKILL.md               # Entry point: quick start, core rules, gotchas, index of references
 └── references/
-    ├── api-reference.md  # SDK method signatures
-    ├── webhook-events.md # Webhook event types and payloads
-    └── examples.md       # Advanced agent patterns
+    ├── python.md          # Python: client, inboxes, messages, threads, drafts, errors
+    ├── typescript.md      # The same in TypeScript
+    ├── inbox-settings.md  # Aliases, deactivation, signatures, allow/block lists, forwarding
+    ├── events.md          # Event types and payload shapes
+    ├── webhooks.md        # Subscriptions, signature verification, delivery, polling
+    ├── websockets.md      # Connecting, subscribing, reconnecting
+    ├── admin.md           # Domains and DNS, pods, API keys, metrics, IMAP/SMTP
+    ├── deliverability.md  # Triage for bounced, spam-foldered or missing mail
+    ├── calendar.md        # Calendar events and invitations
+    ├── agentid.md         # App sign-in, stored credentials, hosted browsers
+    ├── labs.md            # Agent Armor and smart labels (Labs)
+    └── examples.md        # Complete programs to start from
 ```
 
-## What's Included
+Claude reads `SKILL.md` first and opens a reference file only when the task needs it.
 
-### SKILL.md
-- Quick start (installation, initialization, first email)
-- Resource hierarchy (Organization → Pod → Inbox → Thread → Message)
-- Common workflows (send, reply, webhooks, websockets)
-- AI agent integration (agentmail-toolkit)
-- Best practices (idempotency, webhook handling, reply extraction)
-- Critical gotchas (deliverability, DNS records, webhooks, pods)
-- IMAP/SMTP access
+## What's Covered
 
-### references/api-reference.md
-- Method signatures for: Inboxes, Messages, Threads, Webhooks, WebSockets, Domains, Pods, Drafts, API Keys, Metrics, Organizations
-- Parameter tables and object shapes
-- Error types and pagination
+- Quick start, core rules and API gotchas for the Python and TypeScript SDKs
+- Mail: inboxes, sending and reading, labels, threads, drafts, attachments
+- Events: webhooks with signature verification, WebSockets, every event type
+- Administration: custom domains and DNS records, pods, API keys and permissions, metrics, IMAP and SMTP
+- Calendar, AgentID app sign-in, stored credentials, hosted browsers
+- Labs features: Agent Armor and smart labels
+- Three end-to-end example programs
 
-### references/webhook-events.md
-- Payload examples for 7 event types
-- `message.received`, `message.sent`, `message.delivered`, `message.bounced`, `message.complained`, `message.rejected`, `domain.verified`
-- The API has added event types since. See [Webhook Events](https://docs.agentmail.to/events) for the current list.
-
-### references/examples.md
-- Event-driven agent (Flask + ngrok)
-- WebSocket real-time agent
-- Multi-step workflow with state
-- Human-in-the-loop with drafts
-- Label-based workflow
-- Multi-tenant with pods
-- Attachment processing
-- TypeScript examples
+The reference files list what an agent gets wrong even with the SDK types in hand, not every method. Every code example is type-checked against the published SDKs (`agentmail` 2.0.39 for Python, 0.5.67 for TypeScript).
 
 ## Installation
 
-AgentMail's maintained skills and plugin for Claude Code, Cursor, and Codex are documented in the [AgentMail docs](https://docs.agentmail.to/integrations/skills). They include their own `agentmail` skill, so install either that skill or this one, not both.
+AgentMail's skills CLI and plugin for Claude Code, Cursor, and Codex are documented in the [AgentMail docs](https://docs.agentmail.to/integrations/skills). They install this same `agentmail` skill along with others, so use one install path, not both.
 
 To install this skill, clone the repository, then run the commands for your tool from the same directory. For a project install, that directory is your project root.
 
